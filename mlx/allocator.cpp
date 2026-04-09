@@ -17,6 +17,17 @@ Buffer malloc(size_t size) {
   return buffer;
 }
 
+Buffer mmap(size_t size,
+    void (^deallocator)(void*, NS::UInteger)) {
+  auto buffer = allocator().mmap(size, deallocator);
+  if (!buffer.ptr()) {
+    std::ostringstream msg;
+    msg << "[mmap] Unable to mmap.";
+    throw std::runtime_error(msg.str());
+  }
+  return buffer;
+}
+
 void free(Buffer buffer) {
   allocator().free(buffer);
 }

@@ -83,9 +83,9 @@ array::array(std::initializer_list<int> data, Dtype dtype)
 }
 
 /* Build an array from a shared buffer */
-array::array(allocator::Buffer data, Shape shape, Dtype dtype, Deleter deleter)
+array::array(allocator::Buffer data, Shape shape, Dtype dtype, Deleter deleter, size_t offset_in_bytes)
     : array_desc_(std::make_shared<ArrayDesc>(std::move(shape), dtype)) {
-  set_data(data, deleter);
+  set_data(data, deleter, offset_in_bytes);
 }
 
 void array::detach() {
@@ -139,9 +139,9 @@ bool array::is_tracer() const {
       detail::retain_graph();
 }
 
-void array::set_data(allocator::Buffer buffer, Deleter d) {
+void array::set_data(allocator::Buffer buffer, Deleter d, size_t offset_in_bytes) {
   array_desc_->data = std::make_shared<Data>(buffer, d);
-  array_desc_->data_ptr = buffer.raw_ptr();
+  array_desc_->data_ptr = static_cast<void*>(static_cast<char*>(buffer.raw_ptr()) + offset_in_bytes);
   array_desc_->data_size = size();
   array_desc_->flags.contiguous = true;
   array_desc_->flags.row_contiguous = true;

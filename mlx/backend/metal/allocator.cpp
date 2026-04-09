@@ -5,6 +5,7 @@
 #include "mlx/memory.h"
 
 #include <mach/vm_page_size.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <cstdlib>
 
@@ -128,7 +129,8 @@ Buffer MetalAllocator::malloc(size_t size) {
 
     auto pool = metal::new_scoped_memory_pool();
 
-    // If we have a lot of memory pressure try to reclaim memory from the cache
+    // If we have a lot of memory pressure or are over the maximum cache size,
+    // try to reclaim memory from the cache
     if (mem_required >= gc_limit_ || num_resources_ >= resource_limit_) {
       num_resources_ -=
           buffer_cache_.release_cached_buffers(mem_required - gc_limit_);
@@ -169,6 +171,73 @@ Buffer MetalAllocator::malloc(size_t size) {
   }
 
   return Buffer{static_cast<void*>(buf)};
+}
+
+// Create Metal buffer using mmap'd memory.
+Buffer MetalAllocator::mmap(size_t size,
+    void (^deallocator)(void*, NS::UInteger)) {
+
+  // Metal doesn't like empty buffers
+  if (size == 0) {
+    return Buffer{nullptr};
+  }
+
+  std::unique_lock lk(mutex_);
+
+  if (num_resources_ >= resource_limit_) {
+    std::ostringstream msg;
+    msg << "[metal::mmap] Resource limit (" << resource_limit_
+        << ") exceeded.";
+    throw std::runtime_error(msg.str());
+  }
+
+  lk.unlock();
+
+  int fd = -1;
+  // Create and open a file
+  std::string filename = std::string("10sorswap") + std::tmpnam(nullptr);
+  fd = open(filename.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+  if (fd == -1) {
+    perror("open");
+    std::ostringstream msg;
+    msg << "[metal::malloc] open failed";
+    throw std::runtime_error(msg.str());
+  }
+  // Set file size
+  if (ftruncate(fd, size) == -1) {
+    std::ostringstream msg;
+    msg << "[metal::malloc] ftruncate failed";
+    throw std::runtime_error(msg.str());
+  }
+  // Map the file into memory
+  void* sharedMemory = ::mmap(nullptr, size,
+    PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (sharedMemory == MAP_FAILED) {
+    std::ostringstream msg;
+    msg << "[metal::malloc] mmap file failed";
+    throw std::runtime_error(msg.str());
+  }
+
+  MTL::Buffer* buf = device_->newBuffer(
+    sharedMemory, size, resource_options, deallocator);
+  if (!buf) {
+    std::ostringstream msg;
+    msg << "[metal::mmap] newBuffer failed";
+    throw std::runtime_error(msg.str());
+  }
+  if (!buf) {
+    return Buffer{nullptr};
+  }
+
+  Buffer buffer = Buffer{static_cast<void*>(buf)};
+
+  lk.lock();
+
+  num_resources_++;
+  //active_memory_ += buf->length();
+  //peak_memory_ = std::max(peak_memory_, active_memory_);
+
+  return buffer;
 }
 
 void MetalAllocator::clear_cache() {

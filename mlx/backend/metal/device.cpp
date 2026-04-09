@@ -1,17 +1,20 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
+#include <string>
 
 #define NS_PRIVATE_IMPLEMENTATION
 #define CA_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
 
-#include "mlx/backend/common/utils.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx/utils.h"
+
+namespace fs = std::filesystem;
 
 namespace mlx::core::metal {
 
@@ -78,7 +81,12 @@ MTL::Library* try_load_bundle(
 std::pair<MTL::Library*, NS::Error*> load_colocated_library(
     MTL::Device* device,
     const std::string& relative_path) {
-  auto path = current_binary_dir() / relative_path;
+  std::string binary_dir = get_binary_directory();
+  if (binary_dir.size() == 0) {
+    return {nullptr, nullptr};
+  }
+
+  auto path = fs::path(binary_dir) / relative_path;
   if (!path.has_extension()) {
     path.replace_extension(".metallib");
   }
@@ -108,7 +116,7 @@ std::pair<MTL::Library*, NS::Error*> load_swiftpm_library(
 }
 
 MTL::Library* load_default_library(MTL::Device* device) {
-  NS::Error* error[5];
+  NS::Error* error[4];
   MTL::Library* lib;
   // First try the colocated mlx.metallib
   std::tie(lib, error[0]) = load_colocated_library(device, "mlx");
@@ -127,19 +135,12 @@ MTL::Library* load_default_library(MTL::Device* device) {
     return lib;
   }
 
-  // Try lo load resources from Framework resources if SwiftPM wrapped as a
-  // dynamic framework.
-  std::tie(lib, error[3]) = load_colocated_library(device, "Resources/default");
-  if (lib) {
-    return lib;
-  }
-
   // Finally try default_mtllib_path
-  std::tie(lib, error[4]) = load_library_from_path(device, default_mtllib_path);
+  std::tie(lib, error[3]) = load_library_from_path(device, default_mtllib_path);
   if (!lib) {
     std::ostringstream msg;
     msg << "Failed to load the default metallib. ";
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 4; i++) {
       if (error[i] != nullptr) {
         msg << error[i]->localizedDescription()->utf8String() << " ";
       }
@@ -197,7 +198,7 @@ MTL::Library* load_library(
 
   std::ostringstream msg;
   msg << "Failed to load the metallib " << lib_name << ".metallib. "
-      << "We attempted to load it from <" << current_binary_dir() << "/"
+      << "We attempted to load it from <" << get_binary_directory() << "/"
       << lib_name << ".metallib" << ">";
 #ifdef SWIFTPM_BUNDLE
   msg << " and from the Swift PM bundle.";
@@ -295,11 +296,8 @@ void CommandEncoder::barrier() {
 Device::Device() {
   auto pool = new_scoped_memory_pool();
   device_ = load_device();
-  default_library_ = load_default_library(device_);
+  library_map_ = {{"mlx", load_default_library(device_)}};
   arch_ = std::string(device_->architecture()->name()->utf8String());
-  int ag_tens = arch_[arch_.size() - 3] - '0';
-  int ag_ones = arch_[arch_.size() - 2] - '0';
-  arch_gen_ = ag_tens * 10 + ag_ones;
   auto arch = arch_.back();
   switch (arch) {
     case 'p': // phone
@@ -329,11 +327,11 @@ Device::Device() {
 
 Device::~Device() {
   auto pool = new_scoped_memory_pool();
-  for (auto& [l, kernel_map] : library_kernels_) {
-    l->release();
-    for (auto& [_, k] : kernel_map) {
-      k->release();
-    }
+  for (auto& k : kernel_map_) {
+    k.second->release();
+  }
+  for (auto& l : library_map_) {
+    l.second->release();
   }
   stream_map_.clear();
   device_->release();
@@ -471,34 +469,19 @@ void Device::end_encoding(int index) {
 CommandEncoder& Device::get_command_encoder(int index) {
   auto& stream = get_stream_(index);
   if (stream.encoder == nullptr) {
-    // Ensure there is an active command buffer
-    if (stream.buffer == nullptr) {
-      get_command_buffer(index);
-    }
     stream.encoder = std::make_unique<CommandEncoder>(stream);
     stream.fence = std::make_shared<Fence>(device_->newFence());
   }
   return *stream.encoder;
 }
 
-MTL::Library* Device::get_library(
-    const std::string& name,
-    const std::string& path /* = "" */) {
-  {
-    std::shared_lock rlock(library_mtx_);
-    if (auto it = library_map_.find(name); it != library_map_.end()) {
-      return it->second;
-    }
+void Device::register_library(
+    const std::string& lib_name,
+    const std::string& lib_path) {
+  if (auto it = library_map_.find(lib_name); it == library_map_.end()) {
+    auto new_lib = load_library(device_, lib_name, lib_path.c_str());
+    library_map_.insert({lib_name, new_lib});
   }
-
-  std::unique_lock wlock(library_mtx_);
-  if (auto it = library_map_.find(name); it != library_map_.end()) {
-    return it->second;
-  }
-
-  auto new_lib = load_library(device_, name, path.c_str());
-  library_map_.insert({name, new_lib});
-  return new_lib;
 }
 
 MTL::Library* Device::build_library_(const std::string& source_string) {
@@ -667,19 +650,6 @@ MTL::Library* Device::get_library(
   return mtl_lib;
 }
 
-void Device::clear_library(const std::string& name) {
-  std::unique_lock wlock(library_mtx_);
-  if (auto it = library_map_.find(name); it != library_map_.end()) {
-    auto kernel_map_it = library_kernels_.find(it->second);
-    for (auto& [_, kernel] : kernel_map_it->second) {
-      kernel->release();
-    }
-    library_kernels_.erase(kernel_map_it);
-    it->second->release();
-    library_map_.erase(it);
-  }
-}
-
 MTL::LinkedFunctions* Device::get_linked_functions_(
     const std::vector<MTL::Function*>& funcs) {
   if (funcs.empty()) {
@@ -710,7 +680,6 @@ MTL::ComputePipelineState* Device::get_kernel_(
   std::unique_lock wlock(kernel_mtx_);
 
   // Try loading again to avoid loading twice
-  auto& kernel_map_ = library_kernels_[mtl_lib];
   if (auto it = kernel_map_.find(hash_name); it != kernel_map_.end()) {
     return it->second;
   }
@@ -745,7 +714,6 @@ MTL::ComputePipelineState* Device::get_kernel(
     std::shared_lock lock(kernel_mtx_);
 
     // Look for cached kernel
-    auto& kernel_map_ = library_kernels_[mtl_lib];
     if (auto it = kernel_map_.find(kname); it != kernel_map_.end()) {
       return it->second;
     }
@@ -755,11 +723,23 @@ MTL::ComputePipelineState* Device::get_kernel(
 
 MTL::ComputePipelineState* Device::get_kernel(
     const std::string& base_name,
+    const std::string& lib_name /* = "mlx" */,
     const std::string& hash_name /*  = "" */,
     const MTLFCList& func_consts /*  = {} */,
     const std::vector<MTL::Function*>& linked_functions /*  = {} */) {
-  return get_kernel(
-      base_name, default_library_, hash_name, func_consts, linked_functions);
+  const auto& kname = hash_name.size() == 0 ? base_name : hash_name;
+  {
+    // Multiple readers allowed
+    std::shared_lock lock(kernel_mtx_);
+
+    // Look for cached kernel
+    if (auto it = kernel_map_.find(kname); it != kernel_map_.end()) {
+      return it->second;
+    }
+  }
+  // Search for cached metal lib
+  MTL::Library* mtl_lib = get_library_(lib_name);
+  return get_kernel_(base_name, mtl_lib, kname, func_consts, linked_functions);
 }
 
 void Device::set_residency_set(const MTL::ResidencySet* residency_set) {

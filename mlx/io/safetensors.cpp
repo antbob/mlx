@@ -1,9 +1,12 @@
 // Copyright © 2023 Apple Inc.
 //
 #include <json.hpp>
+#include <sys/mman.h>
 #include <memory>
 #include <stack>
 
+#include "mlx/allocator.h"
+#include "mlx/backend/metal/allocator.h"
 #include "mlx/fast.h"
 #include "mlx/io.h"
 #include "mlx/io/load.h"
@@ -251,8 +254,127 @@ SafetensorsLoad load_safetensors(
   return {res, metadata_map};
 }
 
-SafetensorsLoad load_safetensors(const std::string& file, StreamOrDevice s) {
-  return load_safetensors(std::make_shared<io::ParallelFileReader>(file), s);
+auto deallocator = ^(void* pointer, NS::UInteger length) {
+  if (munmap(pointer, length) != 0) {
+    std::ostringstream msg;
+    msg << "[load_safetensors] munmap failed";
+    throw std::runtime_error(msg.str());
+  }
+};
+
+//SafetensorsLoad load_safetensors(const std::string& file, StreamOrDevice s) {
+//  return load_safetensors(std::make_shared<io::ParallelFileReader>(file), s);
+//}
+
+SafetensorsLoad load_safetensors(const std::string& fpath, StreamOrDevice s) {
+  int fd = open(fpath.c_str(), O_RDONLY);
+  if (fd == -1) {
+    // fd is not valid here.
+    throw std::runtime_error(
+        "[load_safetensors] Failed to open file " + fpath + ": " +
+        strerror(errno));
+  }
+  // Per constraints: fd is NOT closed by this function from this point onwards,
+  // even if subsequent operations fail. It is the caller's responsibility.
+
+  struct stat sb;
+  if (fstat(fd, &sb) == -1) {
+    // fd remains open.
+    throw std::runtime_error(
+        "[load_safetensors] Failed to get file size for " + fpath + ": " +
+        strerror(errno));
+  }
+  size_t file_size = sb.st_size;
+
+  if (file_size == 0) {
+    // fd remains open.
+    throw std::runtime_error("[load_safetensors] File is empty: " + fpath);
+  }
+
+  void* mmap_base_ptr = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (mmap_base_ptr == MAP_FAILED) {
+    // fd remains open. mmapped_base_ptr is MAP_FAILED (effectively nullptr or (void*)-1).
+    throw std::runtime_error(
+        "[load_safetensors] Failed to mmap file " + fpath + ": " +
+        strerror(errno));
+  }
+
+  const char* current_mmap_ptr = static_cast<const char*>(mmap_base_ptr);
+
+  uint64_t jsonHeaderLength = *reinterpret_cast<const uint64_t*>(current_mmap_ptr);
+  // This is the same limit as in the original Rust Safetensors code.
+  constexpr uint64_t kMaxJsonHeaderLength = 100000000;
+  if (jsonHeaderLength <= 0 || jsonHeaderLength >= kMaxJsonHeaderLength) {
+    throw std::runtime_error("[load_safetensors] Invalid json header length");
+  }
+
+  current_mmap_ptr = current_mmap_ptr + 8;
+
+  // Load the json metadata
+  auto metadata = json::parse((char *) current_mmap_ptr,
+    (char *) current_mmap_ptr + jsonHeaderLength);
+
+  current_mmap_ptr = current_mmap_ptr + jsonHeaderLength;
+
+  // Should always be an object on the top-level
+  if (!metadata.is_object()) {
+    throw std::runtime_error(
+        "[load_safetensors] Invalid json metadata");
+  }
+
+  // Load the arrays using metadata
+  std::unordered_map<std::string, array> res;
+  std::unordered_map<std::string, std::string> metadata_map;
+  for (const auto& item : metadata.items()) {
+    if (item.key() == "__metadata__") {
+      for (const auto& meta_item : item.value().items()) {
+        metadata_map.insert({meta_item.key(), meta_item.value()});
+      }
+      continue;
+    }
+    const std::string& dtype = item.value().at("dtype");
+    const Shape& shape = item.value().at("shape");
+    const std::vector<size_t>& data_offsets = item.value().at("data_offsets");
+    if (data_offsets.size() != 2) {
+        // fd remains open, mmap region active.
+        throw std::runtime_error("[load_safetensors] 'data_offsets' for '" +
+          item.key() + "' must be a pair of [start, end] offsets in " + fpath);
+    }
+    if (data_offsets.at(0) > data_offsets.at(1)) {
+        // fd remains open, mmap region active.
+        throw std::runtime_error(
+          "[load_safetensors] Invalid 'data_offsets' (start > end) for key '" +
+          item.key() + "' in " + fpath);
+    }
+    Dtype type = dtype_from_safetensor_str(dtype);
+    size_t data_size = data_offsets.at(1) - data_offsets.at(0);
+    if (data_size > file_size) {
+      // fd remains open, mmap region active.
+      throw std::runtime_error(
+          "[load_safetensors] Tensor data for key '" + item.key() +
+          "' is out of file bounds in " + fpath);
+    }
+
+    auto buffer = allocator::mmap(data_size, deallocator);
+    memcpy(
+        (char *)buffer.raw_ptr(),
+        (char*)current_mmap_ptr + data_offsets.at(0),
+        data_size );
+    array loaded_array = array(buffer, shape, type, [](mlx::core::allocator::Buffer){}, 0);
+
+    if (dtype == ST_F8_E4M3) {
+      loaded_array = f8_e4m3_to_float(loaded_array, bfloat16, s);
+    }
+    res.insert({item.key(), loaded_array});
+  }
+
+  if (munmap(mmap_base_ptr, file_size) != 0) {
+    std::ostringstream msg;
+    msg << "[load_safetensors] munmap failed";
+    throw std::runtime_error(msg.str());
+  }
+
+  return {res, metadata_map};
 }
 
 void save_safetensors(

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdlib>
+#include "Foundation/NSTypes.hpp"
 
 namespace mlx::core::allocator {
 
@@ -30,12 +31,17 @@ class Buffer {
 
 Buffer malloc(size_t size);
 
+Buffer mmap(size_t size,
+    void (^deallocator)(void*, NS::UInteger));
+
 void free(Buffer buffer);
 
 class Allocator {
   /** Abstract base class for a memory allocator. */
  public:
   virtual Buffer malloc(size_t size) = 0;
+  virtual Buffer mmap(size_t size,
+    void (^deallocator)(void*, NS::UInteger)) = 0;
   virtual void free(Buffer buffer) = 0;
   virtual size_t size(Buffer buffer) const = 0;
 
